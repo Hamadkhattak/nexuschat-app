@@ -480,6 +480,18 @@
     <aside class="auth-panel">
       <div class="panel-header">Access Control</div>
 
+      <!-- Quick Demo -->
+      <div class="section" style="background: rgba(0,229,160,0.04);">
+        <div class="section-title" style="color:var(--accent);">Portfolio Demo</div>
+        <div style="font-size:11px; color:var(--text-muted); margin-bottom:10px; line-height:1.45;">
+          One click logs in as <span style="color:var(--text);">Acme Support</span> and opens its isolated chat room.
+        </div>
+        <button class="btn primary" id="demo-join-btn" onclick="quickDemoJoin()" style="margin-top:0;">
+          ⚡ Quick Demo Login &amp; Join
+        </button>
+        <div class="feedback" id="demo-feedback"></div>
+      </div>
+
       <!-- Register -->
       <div class="section">
         <div class="section-title">Register Business</div>
@@ -567,6 +579,10 @@
   let socket = null;
   let myToken = null;
   let myBusinessName = null;
+  let usePollingMode = false;
+  let pollingTimer = null;
+  let activeToken = null;
+  const seenMessageIds = new Set();
 
   // ── HELPERS ──
   function showFeedback(id, msg, type) {
@@ -615,11 +631,15 @@
   }
 
   function clearMessages() {
+    seenMessageIds.clear();
     const container = document.getElementById('messages');
     container.innerHTML = '<div class="empty-state" id="empty-state"><div class="big">⬡</div><p>No messages yet</p></div>';
   }
 
   function appendMessage(data, isHistory) {
+    if (data._id && seenMessageIds.has(String(data._id))) return;
+    if (data._id) seenMessageIds.add(String(data._id));
+
     const container = document.getElementById('messages');
     const empty = document.getElementById('empty-state');
     if (empty) empty.remove();
@@ -631,8 +651,8 @@
     div.innerHTML = `
       <div class="msg-time">${fmtTime(data.createdAt || new Date())}</div>
       <div class="msg-body">
-        <div class="msg-sender ${isSelf ? 'self' : ''}">${escapeHtml(data.sender)}</div>
-        <div class="msg-text">${escapeHtml(data.text)}</div>
+        <div class="msg-sender ${isSelf ? 'self' : ''}">${escapeHtml(String(data.sender || ''))}</div>
+        <div class="msg-text">${escapeHtml(String(data.text || ''))}</div>
       </div>
     `;
     container.appendChild(div);
@@ -701,37 +721,135 @@
     }
   }
 
+  // ── QUICK DEMO ──
+  async function quickDemoJoin() {
+    const btn = document.getElementById('demo-join-btn');
+    btn.disabled = true;
+    try {
+      const res = await fetch(`${API}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'demo@nexuschat.io', password: 'demo1234' }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Demo login failed');
+
+      setToken(data.token);
+      const senderEl = document.getElementById('sender-name');
+      if (!senderEl.value.trim()) senderEl.value = 'Hammad';
+      showFeedback('demo-feedback', `✓ Joined ${data.business.name} room`, 'success');
+      connectSocket();
+    } catch (err) {
+      showFeedback('demo-feedback', err.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ── POLLING FALLBACK (serverless hosts without persistent WebSockets) ──
+  function stopPolling() {
+    if (pollingTimer) {
+      clearInterval(pollingTimer);
+      pollingTimer = null;
+    }
+  }
+
+  async function fetchMessagesOnce(isInitial) {
+    if (!activeToken) return;
+    try {
+      const res = await fetch(`${API}/api/chat/messages`, {
+        headers: { 'Authorization': `Bearer ${activeToken}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      if (isInitial && messages.length > 0) {
+        clearMessages();
+        appendSysMsg(`${messages.length} previous messages`);
+      }
+      messages.forEach(m => appendMessage(m, isInitial));
+      if (isInitial) {
+        document.getElementById('messages').scrollTop = document.getElementById('messages').scrollHeight;
+      }
+    } catch (err) {
+      console.error('[Polling] Failed to fetch messages:', err);
+    }
+  }
+
+  async function startPollingMode(token) {
+    stopPolling();
+    if (socket) {
+      socket.disconnect();
+      socket = null;
+    }
+    usePollingMode = true;
+    activeToken = token;
+
+    try {
+      const res = await fetch(`${API}/api/auth/me`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.name) {
+        throw new Error(data.error || 'Invalid or expired token');
+      }
+      setConnected(data.name);
+      document.getElementById('online-info').textContent = 'Live (HTTP Sync)';
+      clearMessages();
+      await fetchMessagesOnce(true);
+      pollingTimer = setInterval(() => fetchMessagesOnce(false), 2500);
+    } catch (err) {
+      usePollingMode = false;
+      activeToken = null;
+      setDisconnected();
+      showFeedback('connect-feedback', `Connection failed: ${err.message}`, 'error');
+    }
+  }
+
   // ── SOCKET ──
   function connectSocket() {
     const token = document.getElementById('jwt-input').value.trim();
     if (!token) return showFeedback('connect-feedback', 'Paste a JWT token first', 'error');
 
-    if (socket) socket.disconnect();
+    stopPolling();
+    if (socket) {
+      socket.disconnect();
+      socket = null;
+    }
+    usePollingMode = false;
+    activeToken = token;
     clearMessages();
 
-    socket = io({ auth: { token } });
+    if (typeof io === 'undefined') {
+      startPollingMode(token);
+      return;
+    }
+
+    let socketConnected = false;
+    socket = io({ auth: { token }, reconnectionAttempts: 1, timeout: 4000 });
 
     socket.on('connect', () => {
+      socketConnected = true;
       console.log('[Socket] Connected:', socket.id);
     });
 
     socket.on('connect_error', (err) => {
+      if (!socketConnected && !String(err.message || '').toLowerCase().includes('token')) {
+        console.warn('[Socket] Unavailable, switching to HTTP live polling:', err.message);
+        startPollingMode(token);
+        return;
+      }
       showFeedback('connect-feedback', `Connection failed: ${err.message}`, 'error');
       setDisconnected();
     });
 
-    // Get business name from token payload
-    try {
-      const payload = JSON.parse(atob(token.split('.')[1]));
-      // Fetch business name via API
-      fetch(`${API}/api/auth/me`, { headers: { 'Authorization': `Bearer ${token}` } })
-        .then(r => r.json())
-        .then(d => {
-          if (d.name) setConnected(d.name);
-        });
-    } catch(e) {
-      setConnected('Business');
-    }
+    // Fetch business name via API
+    fetch(`${API}/api/auth/me`, { headers: { 'Authorization': `Bearer ${token}` } })
+      .then(r => r.json())
+      .then(d => {
+        if (d.name && !usePollingMode) setConnected(d.name);
+      })
+      .catch(() => {});
 
     socket.on('history', (messages) => {
       clearMessages();
@@ -760,7 +878,7 @@
 
     socket.on('disconnect', (reason) => {
       console.log('[Socket] Disconnected:', reason);
-      if (reason !== 'io client disconnect') {
+      if (reason !== 'io client disconnect' && !usePollingMode) {
         setDisconnected();
         showFeedback('connect-feedback', 'Disconnected from server', 'error');
       }
@@ -768,6 +886,9 @@
   }
 
   function disconnectSocket() {
+    stopPolling();
+    usePollingMode = false;
+    activeToken = null;
     if (socket) {
       socket.disconnect();
       socket = null;
@@ -777,16 +898,38 @@
   }
 
   // ── SEND MESSAGE ──
-  function sendMessage() {
+  async function sendMessage() {
     const sender = document.getElementById('sender-name').value.trim();
     const text = document.getElementById('message-input').value.trim();
 
-    if (!socket || !socket.connected) return showFeedback('connect-feedback', 'Not connected', 'error');
     if (!sender) {
       document.getElementById('sender-name').focus();
       return;
     }
     if (!text) return;
+
+    if (usePollingMode && activeToken) {
+      document.getElementById('message-input').value = '';
+      try {
+        const res = await fetch(`${API}/api/chat/messages`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${activeToken}`,
+          },
+          body: JSON.stringify({ sender, text }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to send message');
+        if (data.message) appendMessage(data.message, false);
+      } catch (err) {
+        showFeedback('connect-feedback', err.message, 'error');
+      }
+      document.getElementById('message-input').focus();
+      return;
+    }
+
+    if (!socket || !socket.connected) return showFeedback('connect-feedback', 'Not connected', 'error');
 
     socket.emit('message', { sender, text });
     document.getElementById('message-input').value = '';
