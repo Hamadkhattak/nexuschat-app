@@ -1,5 +1,4 @@
 {
-  "framework": null,
   "buildCommand": "echo Ready",
   "outputDirectory": "frontend",
   "rewrites": [

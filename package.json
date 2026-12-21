@@ -2,7 +2,7 @@
   "name": "nexuschat-app",
   "version": "1.0.0",
   "description": "Multi-tenant real-time chat platform built with Node.js, Express, Socket.IO, JWT, MongoDB, and Docker",
-  "main": "api/index.js",
+  "main": "index.js",
   "engines": {
     "node": "22.x"
   },
